@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="cs">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Mozek">
+  <meta name="theme-color" content="#9F5F69">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icon-180.png">
+  <title>Druhý mozek</title>
+  <style>
+    :root { --red:#2B0910; --text:#E3D3D6; --label:#D4A9B1; --eiko:#DDD8D0; --pink:#E3CFD2; }
+    * { box-sizing:border-box; margin:0; }
+    html { background:#1D0408; }
+    body {
+      min-height:100vh; min-height:100dvh;
+      padding:calc(18px + env(safe-area-inset-top)) 20px calc(24px + env(safe-area-inset-bottom));
+      background:linear-gradient(170deg,#9F5F69 0%,#67363F 30%,#2E0B13 75%,#1D0408 100%) no-repeat;
+      color:#fff; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+      font-size:16px; line-height:1.45; -webkit-font-smoothing:antialiased;
+    }
+    .wrap { max-width:600px; margin:0 auto; }
+    .top { display:flex; justify-content:space-between; align-items:center; margin-bottom:6px; }
+    .label { font-size:11px; font-weight:500; letter-spacing:.14em; text-transform:uppercase; color:var(--label); }
+    .gear { background:none; border:0; color:var(--label); font-size:13px; padding:4px 0; font-family:inherit; }
+    h1 { font-size:28px; font-weight:300; letter-spacing:-.01em; margin-bottom:18px; }
+    em, .arrow { font-family:"Iowan Old Style","Palatino Linotype",Georgia,serif; font-style:italic; font-weight:400; color:var(--eiko); }
+    textarea, input {
+      display:block; width:100%; padding:14px 16px; font:inherit; color:#fff;
+      background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.18); border-radius:2px;
+      -webkit-appearance:none;
+    }
+    textarea { min-height:220px; resize:vertical; }
+    input { margin-bottom:10px; font-size:15px; }
+    textarea::placeholder, input::placeholder { color:rgba(227,211,214,.55); }
+    textarea:focus, input:focus { outline:none; border-color:var(--eiko); background:rgba(255,255,255,.11); }
+    .row { display:flex; gap:10px; margin-top:12px; }
+    button.btn {
+      border:0; border-radius:2px; padding:15px 18px; font-family:inherit; font-size:15px;
+      font-weight:500; line-height:1; -webkit-tap-highlight-color:transparent;
+    }
+    .btn-primary { flex:1; background:#fff; color:var(--red); }
+    .btn-primary .arrow { color:var(--red); margin-left:6px; }
+    .btn-primary:active { background:var(--eiko); }
+    .btn-primary:disabled { opacity:.55; }
+    .btn-secondary { background:transparent; color:#fff; border:1px solid rgba(255,255,255,.35) !important; }
+    .btn-secondary:active { background:rgba(255,255,255,.1); }
+    #status {
+      display:none; margin-top:16px; padding:12px 14px; background:rgba(255,255,255,.08);
+      border-left:2px solid var(--label); color:var(--text); font-size:14px; line-height:1.5; white-space:pre-wrap;
+    }
+    #status.error { background:rgba(227,207,210,.16); border-left-color:var(--pink); color:#fff; }
+    #queue { margin-top:12px; font-size:13px; color:var(--label); display:none; }
+    #settings { display:none; margin-bottom:18px; }
+    #settings p { font-size:13px; color:var(--text); margin-bottom:10px; }
+    .foot { margin-top:28px; font-size:11px; color:var(--label); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="top">
+      <div class="label">Eterniq</div>
+      <button class="gear" id="gearBtn" type="button">Nastavení</button>
+    </div>
+    <h1>Druhý <em>mozek</em></h1>
+
+    <div id="settings">
+      <p>Vyplň jednou, uloží se jen v tomto telefonu.</p>
+      <input id="endpointInput" type="url" placeholder="URL nasazení končící /exec" autocapitalize="off" autocorrect="off">
+      <input id="tokenInput" type="password" placeholder="Token" autocapitalize="off" autocorrect="off">
+      <button type="button" class="btn btn-secondary" id="saveSettingsBtn" style="width:100%">Uložit nastavení</button>
+    </div>
+
+    <textarea id="noteInput" placeholder="Vlož přepis ze Super Whisperu nebo napiš poznámku…"></textarea>
+
+    <div class="row">
+      <button type="button" class="btn btn-secondary" id="pasteBtn">Vložit schránku</button>
+      <button type="button" class="btn btn-primary" id="saveBtn">Uložit<span class="arrow">→</span></button>
+    </div>
+
+    <div id="status"></div>
+    <div id="queue"></div>
+
+    <div class="foot">Wealth <em>Beyond The</em> Numbers</div>
+  </div>
+
+  <script>
+    var $ = function (id) { return document.getElementById(id); };
+    var noteInput = $("noteInput"), saveBtn = $("saveBtn"), statusBox = $("status"), queueBox = $("queue");
+    var K = { draft: "dm-draft", queue: "dm-queue", endpoint: "dm-endpoint", token: "dm-token" };
+
+    function get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
+    function set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} }
+    function getQueue() { try { return JSON.parse(get(K.queue) || "[]"); } catch (e) { return []; } }
+    function setQueue(q) { set(K.queue, q.length ? JSON.stringify(q) : null); renderQueue(); }
+
+    function showStatus(text, isError) {
+      statusBox.style.display = "block";
+      statusBox.className = isError ? "error" : "";
+      statusBox.textContent = text;
+    }
+    function renderQueue() {
+      var n = getQueue().length;
+      queueBox.style.display = n ? "block" : "none";
+      queueBox.textContent = n ? "Čeká na odeslání: " + n + (n === 1 ? " poznámka" : (n < 5 ? " poznámky" : " poznámek")) : "";
+    }
+    function setBusy(b) {
+      saveBtn.disabled = b;
+      saveBtn.innerHTML = b ? "Odesílám…" : 'Uložit<span class="arrow">→</span>';
+    }
+
+    // --- nastavení ---
+    function toggleSettings(show) {
+      $("settings").style.display = show ? "block" : "none";
+      if (show) { $("endpointInput").value = get(K.endpoint) || ""; $("tokenInput").value = get(K.token) || ""; }
+    }
+    $("gearBtn").onclick = function () { toggleSettings($("settings").style.display !== "block"); };
+    $("saveSettingsBtn").onclick = function () {
+      set(K.endpoint, $("endpointInput").value.trim());
+      set(K.token, $("tokenInput").value.trim());
+      toggleSettings(false);
+      showStatus("Nastavení uloženo.", false);
+      flushQueue();
+    };
+    if (!get(K.endpoint) || !get(K.token)) toggleSettings(true);
+
+    // --- rozepsaný text přežije zavření aplikace ---
+    noteInput.value = get(K.draft) || "";
+    noteInput.addEventListener("input", function () { set(K.draft, noteInput.value); });
+
+    $("pasteBtn").onclick = async function () {
+      try {
+        var clip = await navigator.clipboard.readText();
+        if (clip) { noteInput.value = clip; set(K.draft, clip); noteInput.focus(); }
+      } catch (e) {
+        showStatus("Nepodařilo se přečíst schránku. Podrž prst v poli a dej Vložit.", true);
+      }
+    };
+
+    // --- odeslání ---
+    function send(item) {
+      return fetch(get(K.endpoint), {
+        method: "POST",
+        body: JSON.stringify({ id: item.id, text: item.text, token: get(K.token) })
+      }).then(function (r) { return r.json(); })
+        .then(function (d) {
+          if (d && d.error) { var e = new Error(d.error); e.server = true; throw e; }
+          return d;
+        });
+    }
+
+    function formatResult(res) {
+      var lines = ["Hotovo: " + ((res && res.summary) || "")];
+      if (res && res.actions && res.actions.length) {
+        lines.push("");
+        res.actions.forEach(function (a) { lines.push("• " + a); });
+      }
+      return lines.join("\n");
+    }
+
+    var flushing = false;
+    function flushQueue() {
+      if (flushing || !get(K.endpoint) || !get(K.token)) return Promise.resolve();
+      var q = getQueue();
+      if (!q.length) return Promise.resolve();
+      flushing = true; setBusy(true);
+      showStatus("Zpracovávám přes Gemini…", false);
+      var item = q[0];
+      return send(item).then(function (res) {
+        setQueue(getQueue().filter(function (x) { return x.id !== item.id; }));
+        showStatus(formatResult(res), false);
+        flushing = false; setBusy(false);
+        return flushQueue();
+      }).catch(function (err) {
+        flushing = false; setBusy(false);
+        if (err && err.server) {
+          // chyba na straně skriptu (token, Gemini…) – poznámku vrátíme do pole, ať se neztratí
+          setQueue(getQueue().filter(function (x) { return x.id !== item.id; }));
+          if (!noteInput.value.trim()) { noteInput.value = item.text; set(K.draft, item.text); }
+          showStatus("Chyba: " + err.message + "\nText je zpátky v poli.", true);
+        } else {
+          showStatus("Bez spojení – poznámka je uložená v telefonu a odešle se při dalším otevření.", true);
+        }
+      });
+    }
+
+    saveBtn.onclick = function () {
+      var text = noteInput.value.trim();
+      if (!text) { showStatus("Nejdřív vlož nebo napiš text.", true); return; }
+      var q = getQueue();
+      q.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8), text: text });
+      setQueue(q);
+      noteInput.value = ""; set(K.draft, null);
+      if (!get(K.endpoint) || !get(K.token)) {
+        toggleSettings(true);
+        showStatus("Poznámka je uložená v telefonu. Vyplň nastavení a odešle se.", true);
+        return;
+      }
+      flushQueue();
+    };
+
+    renderQueue();
+    flushQueue();
+    window.addEventListener("online", flushQueue);
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) flushQueue(); });
+
+    if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
+  </script>
+</body>
+</html>
