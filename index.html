@@ -48,6 +48,16 @@
     .btn-primary:disabled { opacity:.55; }
     .btn-secondary { background:transparent; color:#fff; border:1px solid rgba(255,255,255,.35) !important; }
     .btn-secondary:active { background:rgba(255,255,255,.1); }
+    .mic {
+      width:100%; display:flex; align-items:center; justify-content:center; gap:10px;
+      margin-bottom:12px; padding:18px !important; font-size:16px !important;
+      background:rgba(255,255,255,.12); color:#fff; border:1px solid rgba(255,255,255,.35) !important;
+    }
+    .mic .dot { width:12px; height:12px; border-radius:50%; background:var(--pink); flex:none; }
+    .mic.rec { background:#fff; color:var(--red); }
+    .mic.rec .dot { background:#B3261E; animation:pulse 1s infinite; }
+    .mic:disabled { opacity:.55; }
+    @keyframes pulse { 50% { opacity:.25; } }
     #status {
       display:none; margin-top:16px; padding:12px 14px; background:rgba(255,255,255,.08);
       border-left:2px solid var(--label); color:var(--text); font-size:14px; line-height:1.5; white-space:pre-wrap;
@@ -73,6 +83,8 @@
       <input id="tokenInput" type="password" placeholder="Token" autocapitalize="off" autocorrect="off">
       <button type="button" class="btn btn-secondary" id="saveSettingsBtn" style="width:100%">Uložit nastavení</button>
     </div>
+
+    <button type="button" class="btn mic" id="micBtn"><span class="dot"></span><span id="micLabel">Nahrát a uložit</span></button>
 
     <textarea id="noteInput" placeholder="Vlož přepis ze Super Whisperu nebo napiš poznámku…"></textarea>
 
@@ -202,10 +214,129 @@
       flushQueue();
     };
 
+    // --- hlasová nahrávka → přepis + roztřídění přes Gemini, bez dalšího klepnutí ---
+    var micBtn = $("micBtn"), micLabel = $("micLabel");
+    var recorder = null, chunks = [], recStart = 0, recTimer = null, transcribing = false;
+
+    // nahrávky čekající na přepis drží IndexedDB, aby se při výpadku signálu neztratily
+    function db() {
+      return new Promise(function (res, rej) {
+        var r = indexedDB.open("druhy-mozek", 1);
+        r.onupgradeneeded = function () { r.result.createObjectStore("audio", { keyPath: "id" }); };
+        r.onsuccess = function () { res(r.result); };
+        r.onerror = function () { rej(r.error); };
+      });
+    }
+    function dbDo(mode, fn) {
+      return db().then(function (d) {
+        return new Promise(function (res, rej) {
+          var tx = d.transaction("audio", mode), st = tx.objectStore("audio"), out = fn(st);
+          tx.oncomplete = function () { res(out && out.result); };
+          tx.onerror = function () { rej(tx.error); };
+        });
+      });
+    }
+    var audioPut = function (item) { return dbDo("readwrite", function (s) { s.put(item); }); };
+    var audioDel = function (id) { return dbDo("readwrite", function (s) { s.delete(id); }); };
+    var audioAll = function () { return dbDo("readonly", function (s) { return s.getAll(); }); };
+
+    function micIdle(text) {
+      micBtn.classList.remove("rec"); micBtn.disabled = false;
+      micLabel.textContent = text || "Nahrát a uložit";
+    }
+    function fmt(sec) { return Math.floor(sec / 60) + ":" + ("0" + (sec % 60)).slice(-2); }
+
+    micBtn.onclick = function () {
+      if (recorder && recorder.state === "recording") { recorder.stop(); return; }
+      if (!navigator.mediaDevices || !window.MediaRecorder) {
+        showStatus("Tenhle prohlížeč nahrávání nepodporuje. Použij mikrofon na klávesnici.", true); return;
+      }
+      navigator.mediaDevices.getUserMedia({ audio: true }).then(function (stream) {
+        var type = MediaRecorder.isTypeSupported("audio/mp4") ? "audio/mp4" : "";
+        recorder = new MediaRecorder(stream, type ? { mimeType: type, audioBitsPerSecond: 48000 } : undefined);
+        chunks = [];
+        recorder.ondataavailable = function (e) { if (e.data && e.data.size) chunks.push(e.data); };
+        recorder.onstop = function () {
+          clearInterval(recTimer);
+          stream.getTracks().forEach(function (t) { t.stop(); });
+          var blob = new Blob(chunks, { type: recorder.mimeType || type || "audio/mp4" });
+          if (blob.size < 2000) { micIdle(); showStatus("Nahrávka je moc krátká.", true); return; }
+          var item = { id: Date.now().toString(36), blob: blob, mime: blob.type, at: Date.now() };
+          audioPut(item).catch(function () {}).then(function () { transcribePending(); });
+          // když IndexedDB selže, odešleme aspoň tuto nahrávku přímo
+          pendingFallback = item;
+        };
+        recorder.start(1000);
+        recStart = Date.now();
+        micBtn.classList.add("rec");
+        micLabel.textContent = "Nahrávám 0:00 – klepni pro uložení";
+        recTimer = setInterval(function () {
+          micLabel.textContent = "Nahrávám " + fmt(Math.round((Date.now() - recStart) / 1000)) + " – klepni pro uložení";
+        }, 500);
+      }).catch(function () {
+        showStatus("Bez přístupu k mikrofonu. Povol ho v Nastavení iPhonu (Safari → Mikrofon).", true);
+      });
+    };
+
+    var pendingFallback = null;
+    function blobToB64(blob) {
+      return new Promise(function (res, rej) {
+        var r = new FileReader();
+        r.onload = function () { res(String(r.result).split(",")[1]); };
+        r.onerror = function () { rej(r.error); };
+        r.readAsDataURL(blob);
+      });
+    }
+
+    function transcribeOne(item) {
+      return blobToB64(item.blob).then(function (b64) {
+        return fetch(get(K.endpoint), {
+          method: "POST",
+          body: JSON.stringify({ action: "voice", id: "v" + item.id, audio: b64, mime: item.mime, token: get(K.token) })
+        });
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (d && d.error) { var e = new Error(d.error); e.server = true; throw e; }
+        var msg = formatResult(d);
+        if (d && d.transcript) msg += "\n\nPřepis:\n" + d.transcript;
+        lastResult = msg;
+        return audioDel(item.id).catch(function () {});
+      });
+    }
+    var lastResult = "";
+
+    function transcribePending() {
+      if (transcribing || (recorder && recorder.state === "recording")) return;
+      if (!get(K.endpoint) || !get(K.token)) { micIdle(); return; }
+      transcribing = true;
+      audioAll().catch(function () { return []; }).then(function (items) {
+        items = items || [];
+        if (!items.length && pendingFallback) items = [pendingFallback];
+        pendingFallback = null;
+        if (!items.length) { transcribing = false; micIdle(); return; }
+        items.sort(function (a, b) { return a.at - b.at; });
+        micBtn.disabled = true; micLabel.textContent = "Zpracovávám…";
+        showStatus("Přepisuji a třídím přes Gemini… (aplikaci můžeš zavřít, nahrávka je uložená)", false);
+        var chain = Promise.resolve();
+        items.forEach(function (it) { chain = chain.then(function () { return transcribeOne(it); }); });
+        return chain.then(function () {
+          transcribing = false; micIdle();
+          showStatus(lastResult || "Hotovo.", false);
+        });
+      }).catch(function (err) {
+        transcribing = false; micIdle();
+        showStatus((err && err.server
+          ? "Zpracování se nepovedlo: " + err.message
+          : "Bez spojení.") + "\nNahrávka zůstala v telefonu a odešle se při dalším otevření aplikace.", true);
+      });
+    }
+
     renderQueue();
     flushQueue();
-    window.addEventListener("online", flushQueue);
-    document.addEventListener("visibilitychange", function () { if (!document.hidden) flushQueue(); });
+    transcribePending();
+    window.addEventListener("online", function () { flushQueue(); transcribePending(); });
+    document.addEventListener("visibilitychange", function () {
+      if (!document.hidden) { flushQueue(); transcribePending(); }
+    });
 
     if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
   </script>
