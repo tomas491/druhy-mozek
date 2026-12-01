@@ -1,5 +1,5 @@
 // Při změně souborů zvyš číslo verze, aby si telefon stáhl novou verzi.
-const CACHE = "druhy-mozek-v3";
+const CACHE = "druhy-mozek-v4";
 const FILES = ["./", "index.html", "manifest.webmanifest", "icon-180.png", "icon-512.png"];
 
 self.addEventListener("install", (e) => {

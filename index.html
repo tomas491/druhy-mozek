@@ -58,6 +58,19 @@
     .mic.rec .dot { background:#B3261E; animation:pulse 1s infinite; }
     .mic:disabled { opacity:.55; }
     @keyframes pulse { 50% { opacity:.25; } }
+    .files { display:none; margin-top:10px; }
+    .chip {
+      display:flex; align-items:center; gap:10px; padding:8px 10px; margin-top:6px;
+      background:rgba(255,255,255,.08); border:1px solid rgba(255,255,255,.14); font-size:13px; color:var(--text);
+    }
+    .chip img { width:36px; height:36px; object-fit:cover; flex:none; }
+    .chip .pdf { width:36px; height:36px; flex:none; display:flex; align-items:center; justify-content:center;
+      font-size:10px; font-weight:500; letter-spacing:.08em; color:var(--label); border:1px solid rgba(255,255,255,.25); }
+    .chip .nm { flex:1; min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+    .chip .x { background:none; border:0; color:var(--label); font-size:20px; line-height:1; padding:4px 6px; font-family:inherit; }
+    .row .btn-secondary { flex:1; }
+    .row.full .btn-primary { width:100%; }
+    #fileInput { display:none; }
     #status {
       display:none; margin-top:16px; padding:12px 14px; background:rgba(255,255,255,.08);
       border-left:2px solid var(--label); color:var(--text); font-size:14px; line-height:1.5; white-space:pre-wrap;
@@ -87,9 +100,14 @@
     <button type="button" class="btn mic" id="micBtn"><span class="dot"></span><span id="micLabel">Nahrát a uložit</span></button>
 
     <textarea id="noteInput" placeholder="Vlož přepis ze Super Whisperu nebo napiš poznámku…"></textarea>
+    <div class="files" id="files"></div>
 
     <div class="row">
       <button type="button" class="btn btn-secondary" id="pasteBtn">Vložit schránku</button>
+      <button type="button" class="btn btn-secondary" id="attachBtn">Vložit přílohu</button>
+    </div>
+    <input type="file" id="fileInput" accept="image/*,application/pdf,.pdf" multiple>
+    <div class="row full">
       <button type="button" class="btn btn-primary" id="saveBtn">Uložit<span class="arrow">→</span></button>
     </div>
 
@@ -102,29 +120,22 @@
   <script>
     var $ = function (id) { return document.getElementById(id); };
     var noteInput = $("noteInput"), saveBtn = $("saveBtn"), statusBox = $("status"), queueBox = $("queue");
+    var micBtn = $("micBtn"), micLabel = $("micLabel"), filesBox = $("files"), fileInput = $("fileInput");
     var K = { draft: "dm-draft", queue: "dm-queue", endpoint: "dm-endpoint", token: "dm-token" };
+    var MAX_TOTAL = 20 * 1024 * 1024; // přílohy celkem (po zmenšení fotek)
 
     function get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } }
     function set(k, v) { try { v == null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch (e) {} }
-    function getQueue() { try { return JSON.parse(get(K.queue) || "[]"); } catch (e) { return []; } }
-    function setQueue(q) { set(K.queue, q.length ? JSON.stringify(q) : null); renderQueue(); }
+    function uid() { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+    function configured() { return !!(get(K.endpoint) && get(K.token)); }
 
     function showStatus(text, isError) {
       statusBox.style.display = "block";
       statusBox.className = isError ? "error" : "";
       statusBox.textContent = text;
     }
-    function renderQueue() {
-      var n = getQueue().length;
-      queueBox.style.display = n ? "block" : "none";
-      queueBox.textContent = n ? "Čeká na odeslání: " + n + (n === 1 ? " poznámka" : (n < 5 ? " poznámky" : " poznámek")) : "";
-    }
-    function setBusy(b) {
-      saveBtn.disabled = b;
-      saveBtn.innerHTML = b ? "Odesílám…" : 'Uložit<span class="arrow">→</span>';
-    }
 
-    // --- nastavení ---
+    // ---------- nastavení ----------
     function toggleSettings(show) {
       $("settings").style.display = show ? "block" : "none";
       if (show) { $("endpointInput").value = get(K.endpoint) || ""; $("tokenInput").value = get(K.token) || ""; }
@@ -135,11 +146,11 @@
       set(K.token, $("tokenInput").value.trim());
       toggleSettings(false);
       showStatus("Nastavení uloženo.", false);
-      flushQueue();
+      processOutbox();
     };
-    if (!get(K.endpoint) || !get(K.token)) toggleSettings(true);
+    if (!configured()) toggleSettings(true);
 
-    // --- rozepsaný text přežije zavření aplikace ---
+    // ---------- rozepsaný text přežije zavření aplikace ----------
     noteInput.value = get(K.draft) || "";
     noteInput.addEventListener("input", function () { set(K.draft, noteInput.value); });
 
@@ -152,16 +163,134 @@
       }
     };
 
-    // --- odeslání ---
-    function send(item) {
-      return fetch(get(K.endpoint), {
-        method: "POST",
-        body: JSON.stringify({ id: item.id, text: item.text, token: get(K.token) })
-      }).then(function (r) { return r.json(); })
-        .then(function (d) {
-          if (d && d.error) { var e = new Error(d.error); e.server = true; throw e; }
-          return d;
+    // ---------- přílohy ----------
+    var attached = []; // {name, type, blob}
+
+    function compressImage(file) {
+      return new Promise(function (resolve) {
+        if (!/^image\/(jpeg|png|webp|heic|heif)$/i.test(file.type)) { resolve(file); return; }
+        var url = URL.createObjectURL(file), img = new Image();
+        img.onload = function () {
+          var k = Math.min(1, 2000 / Math.max(img.naturalWidth, img.naturalHeight));
+          var c = document.createElement("canvas");
+          c.width = Math.round(img.naturalWidth * k); c.height = Math.round(img.naturalHeight * k);
+          c.getContext("2d").drawImage(img, 0, 0, c.width, c.height);
+          URL.revokeObjectURL(url);
+          c.toBlob(function (b) { resolve(b && b.size < file.size ? b : file); }, "image/jpeg", 0.85);
+        };
+        img.onerror = function () { URL.revokeObjectURL(url); resolve(file); };
+        img.src = url;
+      });
+    }
+
+    function totalSize() { return attached.reduce(function (s, a) { return s + a.blob.size; }, 0); }
+    function mb(n) { return (n / 1024 / 1024).toFixed(1).replace(".", ",") + " MB"; }
+
+    function renderFiles() {
+      filesBox.innerHTML = "";
+      filesBox.style.display = attached.length ? "block" : "none";
+      attached.forEach(function (a, i) {
+        var row = document.createElement("div"); row.className = "chip";
+        if (/^image\//.test(a.type)) {
+          var im = document.createElement("img"); im.src = URL.createObjectURL(a.blob); row.appendChild(im);
+        } else {
+          var p = document.createElement("div"); p.className = "pdf"; p.textContent = "PDF"; row.appendChild(p);
+        }
+        var nm = document.createElement("div"); nm.className = "nm";
+        nm.textContent = a.name + " · " + mb(a.blob.size); row.appendChild(nm);
+        var x = document.createElement("button"); x.className = "x"; x.type = "button"; x.textContent = "×";
+        x.setAttribute("aria-label", "Odebrat");
+        x.onclick = function () { attached.splice(i, 1); renderFiles(); };
+        row.appendChild(x);
+        filesBox.appendChild(row);
+      });
+    }
+
+    $("attachBtn").onclick = function () { fileInput.click(); };
+    fileInput.onchange = function () {
+      var list = Array.prototype.slice.call(fileInput.files || []);
+      fileInput.value = "";
+      Promise.all(list.map(function (f) {
+        return compressImage(f).then(function (b) {
+          var name = f.name || "priloha";
+          if (b !== f) name = name.replace(/\.[^.]+$/, "") + ".jpg";
+          return { name: name, type: b.type || f.type || "application/octet-stream", blob: b };
         });
+      })).then(function (items) {
+        items.forEach(function (it) {
+          if (totalSize() + it.blob.size > MAX_TOTAL) {
+            showStatus("„" + it.name + "“ je moc velká – přílohy můžou mít dohromady nejvýš 20 MB.", true);
+          } else attached.push(it);
+        });
+        renderFiles();
+      });
+    };
+
+    // ---------- fronta k odeslání (IndexedDB – přežije zavření aplikace i výpadek signálu) ----------
+    function db() {
+      return new Promise(function (res, rej) {
+        var r = indexedDB.open("druhy-mozek", 2);
+        r.onupgradeneeded = function () {
+          var d = r.result;
+          if (!d.objectStoreNames.contains("outbox")) d.createObjectStore("outbox", { keyPath: "id" });
+          if (!d.objectStoreNames.contains("audio")) d.createObjectStore("audio", { keyPath: "id" });
+        };
+        r.onsuccess = function () { res(r.result); };
+        r.onerror = function () { rej(r.error); };
+      });
+    }
+    function store(name, mode, fn) {
+      return db().then(function (d) {
+        return new Promise(function (res, rej) {
+          var tx = d.transaction(name, mode), out = fn(tx.objectStore(name));
+          tx.oncomplete = function () { res(out && out.result); };
+          tx.onerror = function () { rej(tx.error); };
+        });
+      });
+    }
+    var outPut = function (it) { return store("outbox", "readwrite", function (s) { s.put(it); }); };
+    var outDel = function (id) { return store("outbox", "readwrite", function (s) { s.delete(id); }); };
+    var outAll = function () { return store("outbox", "readonly", function (s) { return s.getAll(); }); };
+
+    // převod starších čekajících poznámek (localStorage a starší úložiště nahrávek)
+    function migrate() {
+      var old = [];
+      try { old = JSON.parse(get(K.queue) || "[]"); } catch (e) {}
+      var jobs = old.map(function (q) { return outPut({ id: q.id, kind: "text", text: q.text, files: [], at: Date.now() }); });
+      return Promise.all(jobs).then(function () {
+        set(K.queue, null);
+        return store("audio", "readonly", function (s) { return s.getAll(); });
+      }).then(function (items) {
+        return Promise.all((items || []).map(function (a) {
+          return outPut({ id: "v" + a.id, kind: "voice", blob: a.blob, mime: a.mime, files: [], at: a.at })
+            .then(function () { return store("audio", "readwrite", function (s) { s.delete(a.id); }); });
+        }));
+      }).catch(function () {});
+    }
+
+    function renderQueue(n) {
+      queueBox.style.display = n ? "block" : "none";
+      queueBox.textContent = n ? "Čeká na odeslání: " + n + (n === 1 ? " poznámka" : (n < 5 ? " poznámky" : " poznámek")) : "";
+    }
+
+    var working = false;
+    function setWorking(on) {
+      working = on;
+      saveBtn.disabled = on;
+      saveBtn.innerHTML = on ? "Odesílám…" : 'Uložit<span class="arrow">→</span>';
+      if (!(recorder && recorder.state === "recording")) {
+        micBtn.disabled = on;
+        micLabel.textContent = on ? "Zpracovávám…" : "Nahrát a uložit";
+      }
+    }
+
+    function blobToB64(blob) {
+      return new Promise(function (res, rej) {
+        var r = new FileReader();
+        r.onload = function () { res(String(r.result).split(",")[1]); };
+        r.onerror = function () { rej(r.error); };
+        r.readAsDataURL(blob);
+      });
     }
 
     function formatResult(res) {
@@ -170,80 +299,88 @@
         lines.push("");
         res.actions.forEach(function (a) { lines.push("• " + a); });
       }
+      if (res && res.transcript) lines.push("", "Přepis:", res.transcript);
       return lines.join("\n");
     }
 
-    var flushing = false;
-    function flushQueue() {
-      if (flushing || !get(K.endpoint) || !get(K.token)) return Promise.resolve();
-      var q = getQueue();
-      if (!q.length) return Promise.resolve();
-      flushing = true; setBusy(true);
-      showStatus("Zpracovávám přes Gemini…", false);
-      var item = q[0];
-      return send(item).then(function (res) {
-        setQueue(getQueue().filter(function (x) { return x.id !== item.id; }));
-        showStatus(formatResult(res), false);
-        flushing = false; setBusy(false);
-        return flushQueue();
-      }).catch(function (err) {
-        flushing = false; setBusy(false);
-        if (err && err.server) {
-          // chyba na straně skriptu (token, Gemini…) – poznámku vrátíme do pole, ať se neztratí
-          setQueue(getQueue().filter(function (x) { return x.id !== item.id; }));
-          if (!noteInput.value.trim()) { noteInput.value = item.text; set(K.draft, item.text); }
-          showStatus("Chyba: " + err.message + "\nText je zpátky v poli.", true);
-        } else {
-          showStatus("Bez spojení – poznámka je uložená v telefonu a odešle se při dalším otevření.", true);
+    function send(item) {
+      var files = item.files || [];
+      return Promise.all(files.map(function (f) {
+        return blobToB64(f.blob).then(function (b64) { return { name: f.name, mime: f.type, data: b64 }; });
+      })).then(function (enc) {
+        var body = { id: item.id, token: get(K.token), files: enc };
+        if (item.kind === "voice") {
+          return blobToB64(item.blob).then(function (b64) {
+            body.action = "voice"; body.audio = b64; body.mime = item.mime; return body;
+          });
         }
+        body.text = item.text; return body;
+      }).then(function (body) {
+        return fetch(get(K.endpoint), { method: "POST", body: JSON.stringify(body) }); // text/plain = bez CORS preflightu
+      }).then(function (r) { return r.json(); }).then(function (d) {
+        if (d && d.error) { var e = new Error(d.error); e.server = true; throw e; }
+        return d;
       });
     }
 
-    saveBtn.onclick = function () {
-      var text = noteInput.value.trim();
-      if (!text) { showStatus("Nejdřív vlož nebo napiš text.", true); return; }
-      var q = getQueue();
-      q.push({ id: Date.now().toString(36) + Math.random().toString(36).slice(2, 8), text: text });
-      setQueue(q);
-      noteInput.value = ""; set(K.draft, null);
-      if (!get(K.endpoint) || !get(K.token)) {
-        toggleSettings(true);
-        showStatus("Poznámka je uložená v telefonu. Vyplň nastavení a odešle se.", true);
-        return;
-      }
-      flushQueue();
-    };
-
-    // --- hlasová nahrávka → přepis + roztřídění přes Gemini, bez dalšího klepnutí ---
-    var micBtn = $("micBtn"), micLabel = $("micLabel");
-    var recorder = null, chunks = [], recStart = 0, recTimer = null, transcribing = false;
-
-    // nahrávky čekající na přepis drží IndexedDB, aby se při výpadku signálu neztratily
-    function db() {
-      return new Promise(function (res, rej) {
-        var r = indexedDB.open("druhy-mozek", 1);
-        r.onupgradeneeded = function () { r.result.createObjectStore("audio", { keyPath: "id" }); };
-        r.onsuccess = function () { res(r.result); };
-        r.onerror = function () { rej(r.error); };
-      });
-    }
-    function dbDo(mode, fn) {
-      return db().then(function (d) {
-        return new Promise(function (res, rej) {
-          var tx = d.transaction("audio", mode), st = tx.objectStore("audio"), out = fn(st);
-          tx.oncomplete = function () { res(out && out.result); };
-          tx.onerror = function () { rej(tx.error); };
+    function processOutbox() {
+      if (working || !configured()) return Promise.resolve();
+      return outAll().catch(function () { return []; }).then(function (items) {
+        items = (items || []).sort(function (a, b) { return a.at - b.at; });
+        renderQueue(items.length);
+        if (!items.length) return;
+        setWorking(true);
+        showStatus("Zpracovávám přes Gemini… (aplikaci můžeš zavřít, poznámka je uložená v telefonu)", false);
+        var item = items[0];
+        return send(item).then(function (res) {
+          return outDel(item.id).then(function () {
+            showStatus(formatResult(res), false);
+            setWorking(false);
+            return processOutbox();
+          });
+        }).catch(function (err) {
+          setWorking(false);
+          if (err && err.server && item.kind === "text") {
+            // chyba skriptu u textu: vrátíme text i přílohy zpět, ať jdou opravit a poslat znovu
+            return outDel(item.id).then(function () {
+              if (!noteInput.value.trim()) { noteInput.value = item.text || ""; set(K.draft, noteInput.value); }
+              attached = (item.files || []).concat(attached); renderFiles();
+              renderQueue(items.length - 1);
+              showStatus("Chyba: " + err.message + "\nText i přílohy jsou zpátky ve formuláři.", true);
+            });
+          }
+          showStatus((err && err.server ? "Zpracování se nepovedlo: " + err.message : "Bez spojení.") +
+            "\nPoznámka zůstala v telefonu a odešle se při dalším otevření aplikace.", true);
         });
       });
     }
-    var audioPut = function (item) { return dbDo("readwrite", function (s) { s.put(item); }); };
-    var audioDel = function (id) { return dbDo("readwrite", function (s) { s.delete(id); }); };
-    var audioAll = function () { return dbDo("readonly", function (s) { return s.getAll(); }); };
 
-    function micIdle(text) {
-      micBtn.classList.remove("rec"); micBtn.disabled = false;
-      micLabel.textContent = text || "Nahrát a uložit";
+    function enqueue(item) {
+      return outPut(item).catch(function () {
+        showStatus("Poznámku se nepodařilo uložit v telefonu – zkus to znovu.", true);
+        throw new Error("outbox");
+      }).then(function () {
+        if (!configured()) {
+          toggleSettings(true);
+          showStatus("Poznámka je uložená v telefonu. Vyplň nastavení a odešle se.", true);
+          return outAll().then(function (a) { renderQueue((a || []).length); });
+        }
+        return processOutbox();
+      });
     }
+
+    // ---------- uložit text (+ přílohy) ----------
+    saveBtn.onclick = function () {
+      var text = noteInput.value.trim();
+      if (!text && !attached.length) { showStatus("Nejdřív vlož text, nahrávku nebo přílohu.", true); return; }
+      var item = { id: uid(), kind: "text", text: text, files: attached.slice(), at: Date.now() };
+      enqueue(item).then(function () {}, function () {});
+      noteInput.value = ""; set(K.draft, null);
+      attached = []; renderFiles();
+    };
+
+    // ---------- hlasová nahrávka → přepis + roztřídění ----------
+    var recorder = null, chunks = [], recStart = 0, recTimer = null;
     function fmt(sec) { return Math.floor(sec / 60) + ":" + ("0" + (sec % 60)).slice(-2); }
 
     micBtn.onclick = function () {
@@ -259,16 +396,17 @@
         recorder.onstop = function () {
           clearInterval(recTimer);
           stream.getTracks().forEach(function (t) { t.stop(); });
+          micBtn.classList.remove("rec");
           var blob = new Blob(chunks, { type: recorder.mimeType || type || "audio/mp4" });
-          if (blob.size < 2000) { micIdle(); showStatus("Nahrávka je moc krátká.", true); return; }
-          var item = { id: Date.now().toString(36), blob: blob, mime: blob.type, at: Date.now() };
-          audioPut(item).catch(function () {}).then(function () { transcribePending(); });
-          // když IndexedDB selže, odešleme aspoň tuto nahrávku přímo
-          pendingFallback = item;
+          if (blob.size < 2000) { setWorking(working); showStatus("Nahrávka je moc krátká.", true); return; }
+          var item = { id: "v" + uid(), kind: "voice", blob: blob, mime: blob.type, files: attached.slice(), at: Date.now() };
+          attached = []; renderFiles();
+          setWorking(working);
+          enqueue(item).then(function () {}, function () {});
         };
         recorder.start(1000);
         recStart = Date.now();
-        micBtn.classList.add("rec");
+        micBtn.classList.add("rec"); micBtn.disabled = false;
         micLabel.textContent = "Nahrávám 0:00 – klepni pro uložení";
         recTimer = setInterval(function () {
           micLabel.textContent = "Nahrávám " + fmt(Math.round((Date.now() - recStart) / 1000)) + " – klepni pro uložení";
@@ -278,66 +416,10 @@
       });
     };
 
-    var pendingFallback = null;
-    function blobToB64(blob) {
-      return new Promise(function (res, rej) {
-        var r = new FileReader();
-        r.onload = function () { res(String(r.result).split(",")[1]); };
-        r.onerror = function () { rej(r.error); };
-        r.readAsDataURL(blob);
-      });
-    }
-
-    function transcribeOne(item) {
-      return blobToB64(item.blob).then(function (b64) {
-        return fetch(get(K.endpoint), {
-          method: "POST",
-          body: JSON.stringify({ action: "voice", id: "v" + item.id, audio: b64, mime: item.mime, token: get(K.token) })
-        });
-      }).then(function (r) { return r.json(); }).then(function (d) {
-        if (d && d.error) { var e = new Error(d.error); e.server = true; throw e; }
-        var msg = formatResult(d);
-        if (d && d.transcript) msg += "\n\nPřepis:\n" + d.transcript;
-        lastResult = msg;
-        return audioDel(item.id).catch(function () {});
-      });
-    }
-    var lastResult = "";
-
-    function transcribePending() {
-      if (transcribing || (recorder && recorder.state === "recording")) return;
-      if (!get(K.endpoint) || !get(K.token)) { micIdle(); return; }
-      transcribing = true;
-      audioAll().catch(function () { return []; }).then(function (items) {
-        items = items || [];
-        if (!items.length && pendingFallback) items = [pendingFallback];
-        pendingFallback = null;
-        if (!items.length) { transcribing = false; micIdle(); return; }
-        items.sort(function (a, b) { return a.at - b.at; });
-        micBtn.disabled = true; micLabel.textContent = "Zpracovávám…";
-        showStatus("Přepisuji a třídím přes Gemini… (aplikaci můžeš zavřít, nahrávka je uložená)", false);
-        var chain = Promise.resolve();
-        items.forEach(function (it) { chain = chain.then(function () { return transcribeOne(it); }); });
-        return chain.then(function () {
-          transcribing = false; micIdle();
-          showStatus(lastResult || "Hotovo.", false);
-        });
-      }).catch(function (err) {
-        transcribing = false; micIdle();
-        showStatus((err && err.server
-          ? "Zpracování se nepovedlo: " + err.message
-          : "Bez spojení.") + "\nNahrávka zůstala v telefonu a odešle se při dalším otevření aplikace.", true);
-      });
-    }
-
-    renderQueue();
-    flushQueue();
-    transcribePending();
-    window.addEventListener("online", function () { flushQueue(); transcribePending(); });
-    document.addEventListener("visibilitychange", function () {
-      if (!document.hidden) { flushQueue(); transcribePending(); }
-    });
-
+    // ---------- start ----------
+    migrate().then(processOutbox);
+    window.addEventListener("online", processOutbox);
+    document.addEventListener("visibilitychange", function () { if (!document.hidden) processOutbox(); });
     if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
   </script>
 </body>
