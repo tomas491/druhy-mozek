@@ -349,7 +349,9 @@
               showStatus("Chyba: " + err.message + "\nText i přílohy jsou zpátky ve formuláři.", true);
             });
           }
-          showStatus((err && err.server ? "Zpracování se nepovedlo: " + err.message : "Bez spojení.") +
+          showStatus((err && err.server ? "Zpracování se nepovedlo: " + err.message
+            : (navigator.onLine === false ? "Bez spojení."
+              : "Skript neodpověděl. Zkontroluj URL v Nastavení a v Apps Scriptu Spuštění / nasazení.")) +
             "\nPoznámka zůstala v telefonu a odešle se při dalším otevření aplikace.", true);
         });
       });
